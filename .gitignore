@@ -1,0 +1,21 @@
+# Python / ROS / system
+__pycache__/
+*.pyc
+build/
+install/
+log/
+*.log
+*.db
+.vscode/
+.idea/
+*.swp
+*.egg-info/
+*.pyc
+
+# colcon / catkin
+build/
+install/
+log/
+
+# personal keys/configs
+/etc/turtlebot4/*.key
