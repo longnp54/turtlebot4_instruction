@@ -44,9 +44,26 @@ DISCOVERY_SH="/etc/turtlebot4/discovery.sh"
 
 log()  { echo "[$LOG_TAG] $*"; logger -t "$LOG_TAG" "$*"; }
 warn() { log "WARN: $*"; }
-# So sánh SSID: lowercase + bỏ khoảng trắng thừa. KHÔNG strip band suffix —
-# "X 5GHz" và "X 2.4Ghz" là 2 SSID khác nhau, strip suffix sẽ match nhầm AP.
 normalize() { echo "${1,,}" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'; }
+
+# ── LOCK — ngăn 2 instance chạy song song (NM ghi file → path trigger lại) ──
+LOCK_FILE="/run/tb4-auto-apply.lock"
+COOLDOWN_FILE="/run/tb4-auto-apply.cooldown"
+
+# Cooldown 60s — nếu vừa chạy xong thì bỏ qua trigger tiếp theo
+if [[ -f "$COOLDOWN_FILE" ]]; then
+  LAST=$(cat "$COOLDOWN_FILE" 2>/dev/null || echo 0)
+  NOW=$(date +%s)
+  DIFF=$(( NOW - LAST ))
+  if (( DIFF < 60 )); then
+    log "Cooldown còn $((60 - DIFF))s — bỏ qua trigger này"
+    exit 0
+  fi
+fi
+
+# Flock — nếu đang có instance khác chạy thì thoát ngay
+exec 9>"$LOCK_FILE"
+flock -n 9 || { log "Instance khác đang chạy — thoát"; exit 0; }
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # PHẦN 1 — WIFI
@@ -112,9 +129,20 @@ PY
   # nmcli cần dạng CIDR. Tự thêm prefix thay vì fallback DHCP (mất static IP).
   if [[ "$DHCP" != "true" && -n "$IP" ]]; then
     if [[ "$IP" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
-      # IP trần, thiếu prefix — lấy prefix từ wlan0 hiện tại, fallback /24
+      # IP trần, thiếu prefix — ưu tiên: (1) prefix từ wlan0 đang chạy,
+      # (2) suy ra từ gateway nếu có, (3) fallback /20 cho subnet UET 10.11.x.x
       CUR_PREFIX=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[2]; exit}')
-      IP="${IP}/${CUR_PREFIX:-24}"
+      if [[ -z "$CUR_PREFIX" && -n "$GATEWAY" ]]; then
+        # Gateway 10.11.48.1 → subnet 10.11.x.x/20 — tính prefix từ gateway
+        # Đây là heuristic, không phải tính toán chính xác
+        case "$GATEWAY" in
+          10.11.*) CUR_PREFIX=20 ;;
+          192.168.*) CUR_PREFIX=24 ;;
+          172.16.*|172.17.*|172.18.*|172.19.*|172.2*|172.3*) CUR_PREFIX=16 ;;
+        esac
+        [[ -n "$CUR_PREFIX" ]] && log "Suy ra prefix /$CUR_PREFIX từ gateway $GATEWAY"
+      fi
+      IP="${IP}/${CUR_PREFIX:-20}"
       log "IP thiếu prefix — tự thêm: $IP"
     elif [[ ! "$IP" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$ ]]; then
       # Không phải IP hợp lệ dạng nào cả → DHCP để giữ kết nối
@@ -124,9 +152,9 @@ PY
     fi
   fi
 
-  # Scan tìm SSID thật TRƯỚC khi xóa gì (case-insensitive, nguyên chuỗi)
-  nmcli dev wifi rescan 2>/dev/null || true
-  sleep 3
+  # Lấy SSID thật từ danh sách NM đang có — KHÔNG rescan thủ công
+  # (tránh driver spam chanspec fail -52 trên 5GHz khi regulatory chưa đúng)
+  sleep 2
 
   NORM=$(normalize "$SSID")
   REAL_SSID=""
@@ -139,10 +167,12 @@ PY
   # Build TOÀN BỘ args trước khi xóa — mọi lỗi từ đây trở lên đều vô hại
   ARGS=(type wifi ifname wlan0 con-name "$SSID" ssid "$SSID" connection.autoconnect yes)
 
-  case "${BAND,,}" in
-    5ghz|5gz|5g)  ARGS+=(802-11-wireless.band a)  ;;
-    2.4ghz|2.4g)  ARGS+=(802-11-wireless.band bg) ;;
-  esac
+  # Band: KHÔNG lock band — để NM/driver tự chọn channel phù hợp regulatory
+  # Locking band a (5GHz) gây chanspec fail -52 nếu driver chưa có regulatory đúng
+  # YAML vẫn ghi band để tham khảo nhưng script bỏ qua, không truyền vào nmcli
+  if [[ -n "$BAND" ]]; then
+    log "Band '$BAND' trong YAML — bỏ qua band lock để tránh chanspec fail -52"
+  fi
 
   [[ -n "$PASSWORD" ]] && ARGS+=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$PASSWORD")
 
@@ -179,8 +209,18 @@ PY
   nmcli radio wifi off >/dev/null 2>&1 || true
   sleep 1
   nmcli radio wifi on  >/dev/null 2>&1 || true
-  sleep 2
-  nmcli connection up "$SSID" >/dev/null 2>&1 || warn "connection up thất bại — autoconnect sẽ xử lý"
+
+  # Chờ NM tự scan background — KHÔNG gọi rescan thủ công
+  # rescan thủ công làm driver thử toàn bộ 5GHz channel → spam chanspec fail -52
+  log "Chờ NM scan thấy SSID (tối đa 20s)..."
+  sleep 20
+
+  if ! nmcli connection up "$SSID" >/dev/null 2>&1; then
+    warn "connection up thất bại — thử lại sau 5s"
+    sleep 5
+    nmcli connection up "$SSID" >/dev/null 2>&1 \
+      || warn "connection up thất bại lần 2 — autoconnect sẽ xử lý"
+  fi
 
   log "WiFi apply xong."
 }
@@ -263,6 +303,8 @@ apply_wifi
 apply_ros_settings
 restart_services
 log "=== hoàn tất ==="
+# Ghi timestamp cooldown — ngăn trigger loop trong 60s tiếp theo
+date +%s > "$COOLDOWN_FILE"
 APPLY_SCRIPT
 
 chmod 755 "$SCRIPT_DST"
